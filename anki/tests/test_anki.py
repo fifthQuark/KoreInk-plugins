@@ -6,9 +6,28 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 
 PLUGIN = Path(__file__).resolve().parents[1] / "anki.py"
+
+
+class AnkiConnectHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length))
+        self.server.requests.append(payload)
+        result = 101 if payload["action"] == "addNote" else None
+        body = json.dumps({"result": result, "error": None}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format_string, *args):
+        pass
 
 
 class AnkiPluginTest(unittest.TestCase):
@@ -40,6 +59,20 @@ class AnkiPluginTest(unittest.TestCase):
         )
         replies = [json.loads(line) for line in result.stdout.splitlines()]
         return {reply["id"]: reply for reply in replies}
+
+    def start_anki_connect(self):
+        server = HTTPServer(("127.0.0.1", 0), AnkiConnectHandler)
+        server.requests = []
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+        self.addCleanup(stop)
+        return server, "http://127.0.0.1:%d/" % server.server_port
 
     def test_lookup_card_survives_restart_and_exports(self):
         replies = self.run_plugin([
@@ -120,6 +153,61 @@ class AnkiPluginTest(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["label"], "a hard edge")
         self.assertEqual(items[0]["note"], "Language")
+
+    def test_anki_connect_adds_and_updates_cards(self):
+        server, url = self.start_anki_connect()
+        self.run_plugin([
+            {
+                "id": 2,
+                "method": "setup",
+                "answers": {"anki_connect_url": url},
+            },
+            {
+                "id": 3,
+                "method": "button",
+                "button": "add",
+                "place": "lookup",
+                "word": "quay",
+                "definition": "A hard edge beside the water.",
+            },
+        ])
+        self.run_plugin([
+            {
+                "id": 4,
+                "method": "form",
+                "values": {
+                    "front": "quay",
+                    "back": "A hard edge beside the water.",
+                    "deck": "Reading",
+                },
+            }
+        ])
+
+        replies = self.run_plugin([{"id": 5, "method": "choose", "choice": "sync"}])
+        self.assertIn("ok", replies[5])
+        self.assertEqual(len(server.requests), 1)
+        request = server.requests[0]
+        self.assertEqual(request["action"], "addNote")
+        self.assertEqual(request["version"], 6)
+        self.assertEqual(request["params"]["note"]["deckName"], "Reading")
+        self.assertEqual(request["params"]["note"]["fields"]["Front"], "quay")
+        self.assertEqual(request["params"]["note"]["tags"], ["deck_Reading"])
+        cards = json.loads((self.data / "cards.json").read_text())
+        self.assertEqual(cards[0]["ankiconnect_id"], "101")
+
+        cards[0]["back"] = "Updated definition."
+        (self.data / "cards.json").write_text(json.dumps(cards))
+        replies = self.run_plugin([{"id": 6, "method": "choose", "choice": "sync"}])
+        self.assertIn("ok", replies[6])
+        self.assertEqual(len(server.requests), 2)
+        update = server.requests[1]
+        self.assertEqual(update["action"], "updateNote")
+        self.assertEqual(update["params"]["note"]["id"], 101)
+        self.assertEqual(update["params"]["note"]["fields"]["Back"], "Updated definition.")
+
+        replies = self.run_plugin([{"id": 7, "method": "choose", "choice": "sync"}])
+        self.assertIn("already synced", replies[7]["ok"]["panel"]["text"])
+        self.assertEqual(len(server.requests), 2)
 
 
 if __name__ == "__main__":

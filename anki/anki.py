@@ -9,13 +9,18 @@ import os
 import re
 import sys
 import tempfile
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 DEFAULT_DECKS = ["Reading", "Language"]
+DEFAULT_ANKI_CONNECT_URL = "http://127.0.0.1:8765/"
 CARDS_FILE = "cards.json"
 PENDING_FILE = "pending.json"
 BOOK_FILE = "book.json"
+SETTINGS_FILE = "settings.json"
 EXPORT_FILE = "anki-cards.csv"
+ANKI_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class Failure(Exception):
@@ -90,6 +95,56 @@ def load_object(path):
     if not isinstance(value, dict):
         raise Failure("other", "Could not read saved Anki data.")
     return value
+
+
+def normalize_anki_connect_url(value):
+    value = text(value, 2048).strip() or DEFAULT_ANKI_CONNECT_URL
+    if any(not character.isprintable() for character in value):
+        raise Failure("other", "Enter a valid AnkiConnect server address.")
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as error:
+        raise Failure("other", "Enter a valid AnkiConnect server address.") from error
+    if (
+        parsed.scheme not in ("http", "https")
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+        or (port is not None and port == 0)
+    ):
+        raise Failure("other", "Enter a valid HTTP or HTTPS AnkiConnect server address.")
+    return value.rstrip("/") + "/"
+
+
+def get_anki_connect_url():
+    settings = load_object(folders.data / SETTINGS_FILE)
+    return normalize_anki_connect_url(settings.get("anki_connect_url"))
+
+
+def setup(message):
+    settings = load_object(folders.data / SETTINGS_FILE)
+    if "answers" not in message:
+        return {
+            "fields": [
+                {
+                    "id": "anki_connect_url",
+                    "label": "AnkiConnect URL",
+                    "type": "text",
+                    "value": get_anki_connect_url(),
+                }
+            ]
+        }
+    answers = message.get("answers")
+    if not isinstance(answers, dict):
+        raise Failure("other", "Invalid AnkiConnect setup answers.")
+    settings["anki_connect_url"] = normalize_anki_connect_url(answers.get("anki_connect_url"))
+    write_json(folders.data / SETTINGS_FILE, settings)
+    return {}
 
 
 class Folders:
@@ -226,6 +281,9 @@ def save_card(message):
     cards = load_cards(folders.data)
     for index, existing in enumerate(cards):
         if existing.get("id") == card["id"]:
+            for key in ("ankiconnect_id", "sync_signature"):
+                if key in existing:
+                    card[key] = existing[key]
             cards[index] = card
             break
     else:
@@ -239,7 +297,7 @@ def save_card(message):
         marks.append({"word": text(pending.get("word"), 1000), "style": "underline"})
     return {
         "marks": marks,
-        "panel": {"kind": "message", "text": "Saved to Anki cards. Export them from the book menu."},
+        "panel": {"kind": "message", "text": "Saved to Anki cards. Sync or export them from the book menu."},
     }
 
 
@@ -254,6 +312,7 @@ def make_menu():
             "kind": "choice",
             "title": "Anki cards (%d saved)" % len(cards),
             "options": [
+                {"id": "sync", "label": "Sync with AnkiConnect"},
                 {"id": "export", "label": "Export cards to CSV"},
                 {"id": "list", "label": "Show saved cards"},
             ],
@@ -265,14 +324,104 @@ def tag(value, limit=200):
     return re.sub(r"\s+", "_", text(value, limit)).strip() or "unknown"
 
 
-def card_tags(card):
+def card_tag_list(card):
     tags = ["deck_" + tag(card.get("deck", DEFAULT_DECKS[0]))]
     book = card.get("book")
     if isinstance(book, dict) and text(book.get("title"), 2048):
         tags.append("book_" + tag(book.get("title"), 200))
     if text(card.get("chapter"), 2048):
         tags.append("chapter_" + tag(card.get("chapter"), 200))
-    return " ".join(tags)
+    return tags
+
+
+def card_tags(card):
+    return " ".join(card_tag_list(card))
+
+
+def progress(message, label, part):
+    send({"id": message.get("id"), "progress": {"text": label, "part": part}})
+
+
+def anki_request(action, params):
+    payload = {"action": action, "version": 6, "params": params}
+    request = urllib.request.Request(
+        get_anki_connect_url(),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with ANKI_OPENER.open(request, timeout=5) as response:
+            body = json.load(response)
+    except Exception as error:
+        raise Failure(
+            "offline",
+            "Could not reach AnkiConnect. Check that Anki and the AnkiConnect add-on are running.",
+        ) from error
+    if not isinstance(body, dict):
+        raise Failure("other", "AnkiConnect returned an invalid response.")
+    error = body.get("error")
+    if error:
+        reason = text(error, 300) or "Unknown error"
+        raise Failure("other", "AnkiConnect could not sync the card: %s" % reason)
+    return body.get("result")
+
+
+def anki_note(card):
+    return {
+        "deckName": text(card.get("deck"), 200).strip() or DEFAULT_DECKS[0],
+        "modelName": "Basic",
+        "fields": {
+            "Front": text(card.get("front"), 65536),
+            "Back": text(card.get("back"), 262144),
+        },
+        "tags": card_tag_list(card),
+    }
+
+
+def sync_signature(note):
+    encoded = json.dumps(note, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def sync_cards(message):
+    cards = load_cards(folders.data)
+    if not cards:
+        return message_panel("No saved cards yet. Select text or look up a word first.")
+    synced = 0
+    for index, card in enumerate(cards):
+        note = anki_note(card)
+        signature = sync_signature(note)
+        note_id = text(card.get("ankiconnect_id"), 100)
+        if note_id and card.get("sync_signature") == signature:
+            continue
+        progress(message, "Syncing cards with AnkiConnect", index / len(cards))
+        if note_id:
+            try:
+                note["id"] = int(note_id)
+            except ValueError as error:
+                raise Failure("other", "Saved AnkiConnect note ID is invalid.") from error
+            if note["id"] <= 0:
+                raise Failure("other", "Saved AnkiConnect note ID is invalid.")
+            action = "updateNote"
+            params = {"note": note}
+        else:
+            action = "addNote"
+            params = {
+                "note": note,
+                "options": {"allowDuplicate": False, "duplicateScope": "deck"},
+            }
+        result = anki_request(action, params)
+        if not note_id:
+            if not isinstance(result, int) or isinstance(result, bool) or result <= 0:
+                raise Failure("other", "AnkiConnect returned an invalid note ID.")
+            card["ankiconnect_id"] = str(result)
+        card["sync_signature"] = signature
+        write_json(folders.data / CARDS_FILE, cards)
+        synced += 1
+    if not synced:
+        return message_panel("All cards are already synced with AnkiConnect.")
+    return message_panel("Synced %d cards to AnkiConnect." % synced)
 
 
 def export_cards(cards):
@@ -326,6 +475,8 @@ def show_card(card):
 
 def choose_card(message):
     choice = text(message.get("choice"), 512)
+    if choice == "sync":
+        return sync_cards(message)
     cards = load_cards(folders.data)
     if choice == "export":
         return export_cards(cards)
@@ -353,11 +504,11 @@ def answer(message):
     method = text(message.get("method"), 50)
     if method == "hello":
         folders = Folders(message)
-        return {"name": "Anki", "version": "1.0"}
+        return {"name": "Anki", "version": "1.1"}
     if folders is None:
         folders = Folders(message)
     if method == "setup":
-        return {}
+        return setup(message)
     if method == "button":
         button = text(message.get("button"), 100)
         if button == "add":
