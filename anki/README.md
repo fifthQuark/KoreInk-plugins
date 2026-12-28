@@ -20,3 +20,14 @@ written as `anki-cards.csv` in the plugin's download directory. The CSV has `Fro
 included as tags; choose the destination deck during Anki's import step.
 
 The plugin does not use the network or send cards to a computer automatically.
+
+## Check
+
+From the repository root:
+
+```sh
+python3 -m unittest discover -s anki/tests -p 'test_*.py'
+```
+
+The tests use temporary plugin folders and cover lookup and selection cards, marks, persistence
+across restarts, saved-card listing, and CSV export.
