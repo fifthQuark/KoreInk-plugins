@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 id = "org.example.anki"
 name = "Anki"
-description = "Save selected text and dictionary lookups as Anki cards, export CSV, and sync with AnkiConnect."
+description = "Create Anki cards with configurable profiles, fields, dictionary lookup, translation, and AnkiConnect sync."
 protocol = 1
 exec = "./anki.py"
 abilities = ["reader"]
@@ -21,4 +21,9 @@ places = ["selection", "lookup"]
 [[reader.button]]
 id = "make"
 label = "Make Anki cards"
+places = ["menu"]
+
+[[reader.button]]
+id = "settings"
+label = "Anki settings"
 places = ["menu"]
